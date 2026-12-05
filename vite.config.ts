@@ -5,7 +5,7 @@ import dotenv from 'dotenv'
 
 dotenv.config({ path: `.env.${process.env.NODE_ENV}` })
 
-import packageJson from './package.json'
+import packageJson from './package.json' with { type: 'json' }
 const deps = packageJson.dependencies
 
 export default defineConfig({
@@ -20,9 +20,13 @@ export default defineConfig({
       },
       shared: {
         react: {
+          singleton: true,
+          strictVersion: true,
           requiredVersion: deps.react
         },
         'react-dom': {
+          singleton: true,
+          strictVersion: true,
           requiredVersion: deps['react-dom']
         },
       },
