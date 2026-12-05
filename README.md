@@ -349,7 +349,7 @@ The same shell on `/tmx-earth`:
 | Icons | `@mui/icons-material` | Empty-state icon |
 | Quality | ESLint 10 + typescript-eslint | Static checks |
 | CI/CD | GitHub Actions, Netlify, `gh-pages` | Lint/build, security scan, publishing |
-| Node | 20.19+ or 22.12+ | Vite 8 requirement |
+| Node | 22.22+ (24 recommended) | React Router 8 and Vite 8 requirement |
 
 ## Project structure
 
@@ -388,7 +388,7 @@ The same shell on `/tmx-earth`:
 
 ### Prerequisites
 
-- Node.js **20.19+** or **22.12+** (Vite 8 requirement)
+- Node.js **22.22+** (Node 24 recommended; required by React Router 8)
 - Yarn 1.22+ (the repository uses Yarn; `corepack enable` is recommended)
 - Network access to the remote `remoteEntry.js` URLs in your env file
 
@@ -538,7 +538,7 @@ plugin but exposes no modules.
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | PR and push to `main` | Node 20, frozen Yarn install, lint, build |
+| [`ci.yml`](.github/workflows/ci.yml) | PR and push to `main` | Node 24 from `.nvmrc`, frozen Yarn install, lint, build |
 | [`codeql.yml`](.github/workflows/codeql.yml) | PR, push, weekly schedule | CodeQL analysis for JavaScript/TypeScript |
 | [`code-review.yml`](.github/workflows/code-review.yml) | PR to `main` | Runs ESLint through reviewdog and posts PR review comments |
 

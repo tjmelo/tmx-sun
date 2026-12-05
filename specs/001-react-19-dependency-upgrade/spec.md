@@ -66,8 +66,10 @@ intentional.
 - React Router 8 requires React 19.2.7 or later.
 - TypeScript 7 is not currently supported by `typescript-eslint` 8.74.0, whose
   declared TypeScript peer range is below 6.1.0.
-- Vite 8 requires Node 20.19+ or 22.12+; the development environment runs
-  Node 24.21.0, but deployment/build environments must be checked too.
+- React Router 8 requires Node 22.22.0 or later. Vite 8 requires Node 20.19+
+  or 22.12+, so React Router sets the effective minimum. The development
+  environment runs Node 24.21.0; CI and Netlify pin the same version through
+  `.nvmrc`.
 
 ## Success measures
 

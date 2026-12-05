@@ -116,7 +116,7 @@ Follow that shape for the next numbered spec.
 
 [`.github/workflows/`](.github/workflows/) runs three gates on pull requests:
 
-- `ci.yml` — Node 20, frozen install, lint, build
+- `ci.yml` — Node 24 from `.nvmrc`, frozen install, lint, build
 - `codeql.yml` — security analysis for JavaScript/TypeScript
 - `code-review.yml` — ESLint findings posted as PR review comments via reviewdog
 
