@@ -40,6 +40,7 @@ Live demo: [https://tmx-sun.netlify.app/](https://tmx-sun.netlify.app/)
 - [Scripts](#scripts)
 - [Adding a new remote](#adding-a-new-remote)
 - [Build, deployment, and hosting](#build-deployment-and-hosting)
+- [Draft releases from tags](#draft-releases-from-tags)
 - [Testing and quality](#testing-and-quality)
 - [AI-assisted and spec-driven development](#ai-assisted-and-spec-driven-development)
 - [Troubleshooting](#troubleshooting)
@@ -453,6 +454,8 @@ give them different remote URLs.
 | `yarn dev` | Start Vite in development mode |
 | `yarn build` | Type-check with `tsc -b` and build with Vite |
 | `yarn lint` | Run ESLint over the repository |
+| `yarn test:release` | Run focused release-command and tag-workflow tests |
+| `yarn release` | Prepare a versioned release commit/tag and trigger a draft GitHub Release |
 | `yarn preview` | Preview the production build with Vite |
 | `yarn serve` | Serve `dist/` as a static SPA with `serve -s` |
 | `yarn deploy` | Publish `dist/` to GitHub Pages with `gh-pages` |
@@ -534,18 +537,49 @@ fallback is a Netlify feature; GitHub Pages does not read it.
 The host is a consumer, not a provider. Its `remoteEntry` artifact is emitted by the federation
 plugin but exposes no modules.
 
+## Draft releases from tags
+
+The [`tag-release.yml`](.github/workflows/tag-release.yml) workflow runs when a `v*` tag is pushed.
+It accepts SemVer tags such as `v1.2.3`, `v1.2.3-rc.1`, and `v1.2.3+build.5`, resolves the tag to
+its commit, checks out that exact commit, and runs the frozen Yarn install, lint, and production
+build checks. A successful run prepares one **draft GitHub Release** with GitHub-generated notes.
+An existing Release for the tag is left untouched and reported as a conflict.
+
+Prepare a release from a clean, synchronized branch with a nonempty `## [Unreleased]` section:
+
+```sh
+yarn release
+```
+
+Choose major, minor, or patch when prompted. The command checks the repository and version tags,
+runs `yarn test:release`, `yarn lint`, and `yarn build`, then updates `package.json` and transfers
+the Unreleased notes into a dated changelog entry. Review the version, notes, commit, tag, upstream,
+and ordered pushes in the final summary. Confirming creates an annotated tag, pushes the commit
+first and the tag second, and triggers the workflow above. Declining leaves the prepared file
+changes for review without committing or pushing. If the tag push fails after the commit push, use
+the exact `git push <upstream-remote> <tag>` recovery command printed by the tool; do not recreate
+the commit or tag.
+
+Maintainers should review the draft's notes, tag/commit, and validation run before deciding what
+happens next. A draft is release preparation only: it is **not production deployment approval**.
+The React 19 host remains gated until every active remote confirms the React 19 singleton contract,
+including Moon and Earth. This workflow does not publish a Release, run `yarn deploy`, or change
+production hosting or remote configuration.
+
 ## Testing and quality
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| [`ci.yml`](.github/workflows/ci.yml) | PR and push to `main` | Node 24 from `.nvmrc`, frozen Yarn install, lint, build |
+| [`ci.yml`](.github/workflows/ci.yml) | PR and push to `main` | Node 24 from `.nvmrc`, frozen Yarn install, release-tool tests, lint, build |
+| [`tag-release.yml`](.github/workflows/tag-release.yml) | Push of a `v*` tag | Tests release tooling, then validates the tagged commit and prepares a draft Release only |
 | [`codeql.yml`](.github/workflows/codeql.yml) | PR, push, weekly schedule | CodeQL analysis for JavaScript/TypeScript |
 | [`code-review.yml`](.github/workflows/code-review.yml) | PR to `main` | Runs ESLint through reviewdog and posts PR review comments |
 
-There is currently **no unit or integration test suite** in the repository. The quality gate is
-lint + type-check (inside `yarn build`) + production build. If tests are added, the federation
-virtual modules (`TmxMercury/TmxMercury`, etc.) will need to be mocked or aliased in the test
-configuration.
+The host application currently has **no unit or integration test suite**. Release automation has
+focused Node built-in tests, run with `yarn test:release`; CI and the tag-release workflow run them
+before lint and build. The repository quality gate remains release-tool tests, lint, type-check
+(inside `yarn build`), and production build. If application tests are added, the federation virtual modules
+(`TmxMercury/TmxMercury`, etc.) will need to be mocked or aliased in the test configuration.
 
 ## AI-assisted and spec-driven development
 

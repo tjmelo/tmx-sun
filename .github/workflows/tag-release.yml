@@ -1,0 +1,275 @@
+name: Prepare draft release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  draft-release:
+    name: Validate tag and prepare draft
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate SemVer tag
+        id: tag
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          semver_regex='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'
+          if [[ ! "$TAG_NAME" =~ $semver_regex ]]; then
+            echo "::error title=Invalid version tag::$TAG_NAME is not a valid v-prefixed SemVer tag."
+            exit 1
+          fi
+
+          tag_without_build="${TAG_NAME%%+*}"
+          if [[ "$tag_without_build" == *-* ]]; then
+            prerelease=true
+          else
+            prerelease=false
+          fi
+
+          {
+            printf 'name=%s\n' "$TAG_NAME"
+            printf 'prerelease=%s\n' "$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Resolve tag to commit
+        id: resolve
+        env:
+          TAG_NAME: ${{ steps.tag.outputs.name }}
+        shell: bash
+        run: |
+          if ! commit_sha="$(git rev-parse --verify "${TAG_NAME}^{commit}" 2>/dev/null)"; then
+            echo "::error title=Tag does not resolve to a commit::$TAG_NAME cannot be resolved to a commit."
+            exit 1
+          fi
+          if [[ "$(git cat-file -t "$commit_sha")" != "commit" ]]; then
+            echo "::error title=Invalid tag target::$TAG_NAME does not resolve to a commit object."
+            exit 1
+          fi
+
+          printf 'commit_sha=%s\n' "$commit_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.commit_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify checked out commit
+        env:
+          EXPECTED_COMMIT: ${{ steps.resolve.outputs.commit_sha }}
+        shell: bash
+        run: |
+          actual_commit="$(git rev-parse HEAD)"
+          if [[ "$actual_commit" != "$EXPECTED_COMMIT" ]]; then
+            echo "::error title=Unexpected checkout::Expected $EXPECTED_COMMIT but checked out $actual_commit."
+            exit 1
+          fi
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: yarn
+
+      - name: Install dependencies
+        run: yarn install --frozen-lockfile
+
+      - name: Test release tooling
+        run: yarn test:release
+
+      - name: Lint tagged commit
+        run: yarn lint
+
+      - name: Build tagged commit
+        run: yarn build
+
+      - name: Create and verify draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.tag.outputs.name }}
+          PRERELEASE: ${{ steps.tag.outputs.prerelease }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          api_root="https://api.github.com/repos/$REPOSITORY"
+          tag_encoded="$(jq -rn --arg value "$TAG_NAME" '$value | @uri')"
+          release_by_tag_url="$api_root/releases/tags/$tag_encoded"
+          response_file="$(mktemp)"
+          payload_file="$(mktemp)"
+          trap 'rm -f "$response_file" "$payload_file"' EXIT
+
+          api_status=""
+          api_exit_code=0
+          api_request() {
+            local method="$1"
+            local url="$2"
+            local data_file="${3:-}"
+            api_exit_code=0
+            if [[ -n "$data_file" ]]; then
+              api_status="$(curl --silent --show-error --connect-timeout 10 --max-time 60 \
+                --output "$response_file" --write-out '%{http_code}' \
+                --request "$method" \
+                --header "Authorization: Bearer $GH_TOKEN" \
+                --header 'Accept: application/vnd.github+json' \
+                --header 'X-GitHub-Api-Version: 2022-11-28' \
+                --header 'Content-Type: application/json' \
+                --data-binary "@$data_file" "$url")" || api_exit_code=$?
+            else
+              api_status="$(curl --silent --show-error --connect-timeout 10 --max-time 60 \
+                --output "$response_file" --write-out '%{http_code}' \
+                --request "$method" \
+                --header "Authorization: Bearer $GH_TOKEN" \
+                --header 'Accept: application/vnd.github+json' \
+                --header 'X-GitHub-Api-Version: 2022-11-28' \
+                "$url")" || api_exit_code=$?
+            fi
+          }
+
+          transient_status() {
+            [[ "$api_status" == "429" || "$api_status" =~ ^5[0-9][0-9]$ || "$api_exit_code" -ne 0 ]]
+          }
+
+          existing_release_lookup() {
+            local attempt
+            for attempt in 1 2 3; do
+              api_request GET "$release_by_tag_url"
+              if [[ "$api_exit_code" -eq 0 && "$api_status" == "200" ]]; then
+                return 0
+              fi
+              if [[ "$api_exit_code" -eq 0 && "$api_status" == "404" ]]; then
+                return 1
+              fi
+              if ! transient_status || [[ "$attempt" -eq 3 ]]; then
+                echo "::error title=Release lookup failed::Could not check the exact tag $TAG_NAME (HTTP ${api_status:-000}, curl $api_exit_code)."
+                return 2
+              fi
+              sleep "$attempt"
+            done
+          }
+
+          if existing_release_lookup; then
+            echo "::error title=Release already exists::A GitHub Release already exists for $TAG_NAME; it was left unchanged."
+            exit 1
+          else
+            lookup_result=$?
+            if [[ "$lookup_result" -eq 2 ]]; then
+              exit 1
+            fi
+          fi
+
+          jq -n \
+            --arg tag "$TAG_NAME" \
+            --argjson prerelease "$PRERELEASE" \
+            '{
+              tag_name: $tag,
+              draft: true,
+              prerelease: $prerelease,
+              generate_release_notes: true
+            }' > "$payload_file"
+          if ! jq -e '.generate_release_notes == true' "$payload_file" >/dev/null; then
+            echo "::error title=Invalid release request::The create request must enable GitHub-generated release notes."
+            exit 1
+          fi
+
+          created=false
+          for attempt in 1 2 3; do
+            api_request POST "$api_root/releases" "$payload_file"
+            create_status="$api_status"
+            create_exit_code="$api_exit_code"
+            if [[ "$create_exit_code" -eq 0 && "$create_status" == "201" ]]; then
+              created=true
+              break
+            fi
+
+            if [[ "$create_exit_code" -eq 0 && ( "$create_status" == "409" || "$create_status" == "422" ) ]]; then
+              if existing_release_lookup; then
+                echo "::error title=Release creation conflict::$TAG_NAME now has a Release; no existing Release was modified."
+              else
+                lookup_result=$?
+                if [[ "$lookup_result" -eq 2 ]]; then
+                  echo "::error title=Release creation failed::Creation returned HTTP $create_status and the exact-tag lookup also failed."
+                else
+                  echo "::error title=Release creation failed::GitHub rejected the create request for $TAG_NAME (HTTP $create_status); no retry was attempted."
+                fi
+              fi
+              exit 1
+            fi
+
+            if [[ "$create_status" == "429" || "$create_status" =~ ^5[0-9][0-9]$ || "$create_exit_code" -ne 0 ]]; then
+              if existing_release_lookup; then
+                echo "::error title=Ambiguous release creation::A Release for $TAG_NAME exists after an uncertain create response; it was left unchanged and no retry was attempted."
+                exit 1
+              else
+                lookup_result=$?
+                if [[ "$lookup_result" -eq 2 ]]; then
+                  echo "::error title=Ambiguous release creation::Could not determine whether the uncertain create request created a Release; no retry was attempted."
+                  exit 1
+                fi
+              fi
+              if [[ "$attempt" -lt 3 ]]; then
+                echo "::warning::Transient release API failure for $TAG_NAME; retrying create attempt $((attempt + 1))/3 after confirming no Release exists."
+                sleep "$attempt"
+                continue
+              fi
+            fi
+
+            echo "::error title=Release creation failed::Could not create the draft for $TAG_NAME (HTTP ${create_status:-000}, curl $create_exit_code)."
+            exit 1
+          done
+
+          if [[ "$created" != true ]]; then
+            echo "::error title=Release creation failed::No successful create response was received for $TAG_NAME."
+            exit 1
+          fi
+
+          release_id="$(jq -er '.id | select(type == "number")' "$response_file")"
+          generated_body="$(jq -er '.body | select(type == "string" and length > 0)' "$response_file")" || {
+            echo "::error title=Missing generated notes::GitHub did not return a release body after the generated-notes request."
+            exit 1
+          }
+          jq -e \
+            --arg tag "$TAG_NAME" \
+            --argjson prerelease "$PRERELEASE" \
+            '.draft == true and .tag_name == $tag and .prerelease == $prerelease' \
+            "$response_file" >/dev/null || {
+              echo "::error title=Unexpected release response::The created Release did not match the requested tag, draft, or prerelease state."
+              exit 1
+            }
+
+          gate_notice='This draft is release preparation only and is not production deployment approval. Do not deploy the React 19 host until every active remote confirms compatibility with the React 19 singleton contract, including Moon and Earth.'
+          final_body="$(printf '%s\n\n---\n\n%s' "$generated_body" "$gate_notice")"
+          jq -n --arg body "$final_body" '{body: $body}' > "$payload_file"
+          api_request PATCH "$api_root/releases/$release_id" "$payload_file"
+          if [[ "$api_exit_code" -ne 0 || "$api_status" != "200" ]]; then
+            echo "::error title=Could not add deployment gate notice::The draft was created, but its body could not be updated; it remains a draft and was not published."
+            exit 1
+          fi
+
+          jq -e \
+            --arg tag "$TAG_NAME" \
+            --argjson prerelease "$PRERELEASE" \
+            --arg generated "$generated_body" \
+            --arg notice "$gate_notice" \
+            '.draft == true and .tag_name == $tag and .prerelease == $prerelease and (.body | type == "string" and contains($generated) and contains($notice))' \
+            "$response_file" >/dev/null || {
+              echo "::error title=Release response verification failed::The returned Release body did not preserve the generated notes and React singleton gate notice, or its tag/draft metadata did not match the request."
+              exit 1
+            }
+
+          echo "Verified draft Release for $TAG_NAME at $COMMIT_SHA: $(jq -r '.html_url' "$response_file")"
