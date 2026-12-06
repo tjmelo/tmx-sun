@@ -85,12 +85,14 @@ Follow that shape for the next numbered spec.
 4. **Pass the completion gate:**
 
    ```sh
+   yarn test:release
    yarn lint
    yarn build
    ```
 
-   Done means both pass. There is no test suite; `yarn build` (`tsc -b` + Vite) is the type and
-   integration check. Adding a test framework is itself a spec, not an incidental edit.
+   Done means all pass. `yarn build` (`tsc -b` + Vite) is the type and integration check.
+   `yarn test:release` covers the release command and tag workflow; the host application has no
+   unit or integration test suite.
 
 5. **Smoke-test federation changes.** Run `yarn serve`, open each route, and confirm the remote
    renders with no React singleton warning in the console. Mercury, Moon, and Earth render inside a

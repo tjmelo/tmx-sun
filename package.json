@@ -11,6 +11,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
+    "test:release": "node --test tests/release-command.test.mjs tests/tag-release-workflow.test.mjs",
+    "release": "node scripts/release.mjs",
     "preview": "vite preview",
     "predeploy": "yarn build",
     "deploy": "gh-pages -d dist",
