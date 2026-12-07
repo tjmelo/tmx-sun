@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:tmx-sun:react-singleton-attestation:v1",
+  "title": "TMX React Singleton Compatibility Attestation",
+  "description": "Fresh evidence binding one deployed Module Federation remote entry to React 19 and React DOM 19 singleton support.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "applicationId",
+    "deploymentRevision",
+    "issuedAt",
+    "expiresAt",
+    "remoteEntrySha256",
+    "shared"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "applicationId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "deploymentRevision": {
+      "type": "string",
+      "pattern": "^[a-fA-F0-9]{7,64}$"
+    },
+    "issuedAt": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "expiresAt": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "remoteEntrySha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "shared": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "react",
+        "reactDom"
+      ],
+      "properties": {
+        "react": {
+          "$ref": "#/$defs/sharedSingleton"
+        },
+        "reactDom": {
+          "$ref": "#/$defs/sharedSingleton"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sharedSingleton": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "singleton"
+      ],
+      "properties": {
+        "version": {
+          "type": "string",
+          "pattern": "^19\\."
+        },
+        "singleton": {
+          "const": true
+        }
+      }
+    }
+  }
+}

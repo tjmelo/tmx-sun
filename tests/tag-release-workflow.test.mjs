@@ -2,88 +2,131 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 
-const workflowUrl = new URL('../.github/workflows/tag-release.yml', import.meta.url)
-const workflow = await readFile(workflowUrl, 'utf8')
+const workflow = await readFile(new URL('../.github/workflows/tag-release.yml', import.meta.url), 'utf8')
+const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
 
-function stepIndex(stepName) {
-  const index = workflow.indexOf(`- name: ${stepName}`)
-  assert.notEqual(index, -1, `workflow is missing step "${stepName}"`)
-  return index
+function jobBlock(jobName) {
+  const start = workflow.indexOf(`  ${jobName}:\n`)
+  assert.notEqual(start, -1, `workflow is missing job "${jobName}"`)
+  const followingJob = workflow.slice(start + 1).search(/\n  [a-z][\w-]*:\n/)
+  return workflow.slice(start, followingJob === -1 ? undefined : start + 1 + followingJob)
 }
 
-test('workflow triggers v-tags with only contents write permission', () => {
-  assert.match(workflow, /on:\s*\n\s+push:\s*\n\s+tags:\s*\n\s+- ['"]v\*['"]/)
-  assert.match(workflow, /^permissions:\n  contents: write\n/m)
-  const permissions = workflow
-    .split(/^permissions:\n/m)[1]
-    ?.split(/^\S/m)[0]
-    ?.trim()
-  assert.equal(permissions, 'contents: write')
+test('only pushed v-tags start the release workflow; draft and branch events do not', () => {
+  assert.match(workflow, /^on:\n  push:\n    tags:\n      - ['"]v\*['"]/m)
+  assert.doesNotMatch(workflow, /^\s+workflow_run:|^\s+release:\s*$/m)
+  assert.doesNotMatch(workflow, /^\s+branches:/m)
 })
 
-test('workflow validates SemVer and resolves the tag to a commit before exact-SHA checkout', () => {
-  const regexLiteral = workflow.match(/semver_regex='([^']+)'/)?.[1]
-  assert.ok(regexLiteral, 'workflow must define a SemVer validation expression')
-  const semver = new RegExp(regexLiteral)
-  for (const tag of ['v0.0.0', 'v1.2.3', 'v1.2.3-alpha.1', 'v1.2.3+build.5']) {
-    assert.equal(semver.test(tag), true, `${tag} should be accepted`)
+test('SemVer validation, immutable checkout, rerun identity, and release quality gates are explicit', () => {
+  const validate = jobBlock('validate-tag')
+  const semver = new RegExp(validate.match(/semver_regex='([^']+)'/)?.[1] ?? '(?!)')
+  for (const tag of ['v0.0.0', 'v1.2.3', 'v2.0.0-rc.1', 'v1.2.3+build.5']) {
+    assert.equal(semver.test(tag), true, `${tag} must be a supported release tag`)
   }
   for (const tag of ['1.2.3', 'v01.2.3', 'v1.2', 'v1.2.3-01']) {
-    assert.equal(semver.test(tag), false, `${tag} should be rejected`)
+    assert.equal(semver.test(tag), false, `${tag} must not be a supported release tag`)
   }
-
-  assert.match(workflow, /git rev-parse --verify "\$\{TAG_NAME\}\^\{commit\}"/)
-  assert.match(workflow, /git cat-file -t "\$commit_sha"/)
-  assert.match(workflow, /ref: \$\{\{ steps\.resolve\.outputs\.commit_sha \}\}/)
-  assert.match(workflow, /actual_commit="\$\(git rev-parse HEAD\)"/)
-  assert.ok(stepIndex('Validate SemVer tag') < stepIndex('Resolve tag to commit'))
-  assert.ok(stepIndex('Resolve tag to commit') < stepIndex('Checkout tagged commit'))
-  assert.ok(stepIndex('Checkout tagged commit') < stepIndex('Verify checked out commit'))
+  assert.match(validate, /git rev-parse --verify "\$\{TAG_NAME\}\^\{commit\}"/)
+  assert.match(validate, /EVENT_COMMIT_SHA: \$\{\{ github\.sha \}\}/)
+  assert.match(validate, /commit_sha.*EVENT_COMMIT_SHA/s)
+  assert.match(validate, /ref: \$\{\{ steps\.resolve\.outputs\.commit_sha \}\}/)
+  assert.match(validate, /git rev-parse HEAD/)
+  assert.match(validate, /yarn install --frozen-lockfile/)
+  assert.match(validate, /yarn test:release/)
+  assert.match(validate, /yarn lint/)
+  assert.match(validate, /yarn build/)
+  const deploy = jobBlock('deploy-release')
+  assert.match(deploy, /git rev-parse --verify "\$\{TAG_NAME\}\^\{commit\}"/)
+  assert.doesNotMatch(deploy, /git push|git tag (?:-f|--force)|force-push/i)
 })
 
-test('tagged commit lint and build gates run in order before release API work', () => {
-  assert.match(workflow, /yarn install --frozen-lockfile/)
-  assert.ok(stepIndex('Install dependencies') < stepIndex('Lint tagged commit'))
-  assert.ok(stepIndex('Install dependencies') < stepIndex('Test release tooling'))
-  assert.ok(stepIndex('Test release tooling') < stepIndex('Lint tagged commit'))
-  assert.ok(stepIndex('Lint tagged commit') < stepIndex('Build tagged commit'))
-  assert.ok(stepIndex('Build tagged commit') < stepIndex('Create and verify draft release'))
-  assert.match(workflow, /node-version-file: \.nvmrc/)
-  assert.match(workflow, /cache: yarn/)
+test('the validated tag and full SHA artifact precede deployment without draft dependency', () => {
+  const validate = jobBlock('validate-tag')
+  const draft = jobBlock('draft-release')
+  const deploy = jobBlock('deploy-release')
+  assert.match(validate, /git rev-parse --verify "\$\{TAG_NAME\}\^\{commit\}"/)
+  assert.match(validate, /ref: \$\{\{ steps\.resolve\.outputs\.commit_sha \}\}/)
+  assert.match(validate, /yarn install --frozen-lockfile/)
+  assert.match(validate, /yarn test:release/)
+  assert.match(validate, /yarn lint/)
+  assert.match(validate, /yarn build/)
+  assert.match(validate, /deployment-artifact\.mjs create/)
+  assert.match(validate, /actions\/upload-artifact@v4/)
+  assert.match(validate, /commit_sha: \$\{\{ steps\.resolve\.outputs\.commit_sha \}\}/)
+  assert.match(validate, /RUN_ID: \$\{\{ github\.run_id \}\}/)
+
+  assert.match(draft, /needs: validate-tag/)
+  assert.match(draft, /draft: true/)
+  assert.match(draft, /generate_release_notes: true/)
+  assert.match(draft, /GET "\$release_by_tag_url"/)
+  assert.match(draft, /Release already exists/)
+  assert.match(draft, /for attempt in 1 2 3/)
+  assert.match(draft, /Ambiguous release creation/)
+  assert.match(draft, /no retry was attempted/)
+  assert.match(draft, /\.draft == true/)
+  assert.match(draft, /not production deployment approval/)
+  assert.match(draft, /contains\(\$notice\)/)
+  const successfulCreate = draft.indexOf('"201"')
+  const bodyPatch = draft.indexOf('api_request PATCH "$api_root/releases/$release_id"')
+  assert.ok(successfulCreate >= 0 && bodyPatch > successfulCreate)
+  assert.match(deploy, /needs: validate-tag/)
+  assert.doesNotMatch(deploy, /needs:.*draft-release/)
+  assert.match(deploy, /environment:\s*production/)
+  assert.match(deploy, /run-id: \$\{\{ github\.run_id \}\}/)
+  assert.match(deploy, /deployment-artifact\.mjs verify/)
+  assert.match(deploy, /PRODUCTION_DEPLOYMENT_ENABLED/)
 })
 
-test('release creation is draft-only, generates notes, and preserves the React singleton gate', () => {
-  assert.match(workflow, /draft: true/)
-  assert.match(workflow, /generate_release_notes: true/)
-  assert.match(workflow, /prerelease: \$prerelease/)
-  assert.match(workflow, /This draft is release preparation only and is not production deployment approval/)
-  assert.match(workflow, /every active remote confirms compatibility with the React 19 singleton contract, including Moon and Earth/)
-  assert.match(workflow, /\.draft == true and \.tag_name == \$tag and \.prerelease == \$prerelease/)
-  assert.doesNotMatch(
-    workflow,
-    /^\s*(?:run:.*(?:yarn deploy|npm publish|gh-pages)|uses:.*(?:deploy|publish))/im,
-  )
-  assert.doesNotMatch(workflow, /publish:\s*true|yarn deploy|npm publish|gh-pages -d dist/i)
+test('gate evaluation and artifact verification precede two independent target attempts', () => {
+  const deploy = jobBlock('deploy-release')
+  const artifactVerify = deploy.indexOf('deployment-artifact.mjs verify')
+  const gate = deploy.indexOf('check-remote-compatibility.mjs')
+  const pages = deploy.indexOf('GitHub Pages deployment')
+  const netlify = deploy.indexOf('Netlify production deployment')
+  const summary = deploy.indexOf('deployment-results.mjs summary')
+  assert.ok(artifactVerify >= 0 && gate > artifactVerify)
+  assert.ok(pages > gate && netlify > pages)
+  assert.ok(summary > netlify)
+  assert.match(deploy, /if: always\(\)/)
+  assert.match(deploy, /continue-on-error: true/)
+  assert.match(deploy, /provider-acknowledgement-uncertain/)
+  assert.match(deploy, /provider-timeout/)
+  assert.match(deploy, /unauthorized\|forbidden/)
+  assert.match(deploy, /GITHUB_PAGES_RESULT/)
+  assert.match(deploy, /NETLIFY_RESULT/)
+  assert.match(deploy, /NETLIFY_AUTH_TOKEN/)
+  assert.match(deploy, /NETLIFY_SITE_ID/)
+  assert.match(deploy, /netlify deploy --prod --dir dist/)
+  assert.match(deploy, /GITHUB_PAGES_DEPLOY_ENABLED/)
+  assert.match(deploy, /PRODUCTION_DEPLOYMENT_ENABLED/)
+  assert.doesNotMatch(deploy, /--site\s+\$NETLIFY_SITE_ID/)
+  assert.doesNotMatch(deploy, /--auth\s+\$NETLIFY_AUTH_TOKEN/)
 })
 
-test('existing and ambiguous Releases are not duplicated, changed, or published', () => {
-  assert.match(workflow, /GET "\$release_by_tag_url"/)
-  assert.match(workflow, /Release already exists/)
-  assert.match(workflow, /A GitHub Release already exists for \$TAG_NAME; it was left unchanged/)
-  assert.match(workflow, /create_status.*409.*create_status.*422/s)
-  assert.match(workflow, /Ambiguous release creation/)
-  assert.match(workflow, /no retry was attempted/)
-  assert.match(workflow, /for attempt in 1 2 3/)
-  assert.match(workflow, /sleep "\$attempt"/)
-  assert.match(workflow, /created=true/)
-  assert.doesNotMatch(workflow, /gh release edit|actions\/create-release|softprops\/action-gh-release/i)
+test('permissions are least privilege and provider configuration is protected', () => {
+  assert.match(workflow, /^permissions:\n  contents: read$/m)
+  assert.match(jobBlock('draft-release'), /permissions:\n\s+contents: write/)
+  assert.match(jobBlock('deploy-release'), /permissions:\n\s+actions: read\n\s+contents: write/)
+  assert.match(jobBlock('deploy-release'), /environment:\s*production/)
+  assert.match(jobBlock('deploy-release'), /secrets\.NETLIFY_AUTH_TOKEN/)
 })
 
-test('draft body update can only follow this run’s successful create response', () => {
-  const createSuccess = workflow.indexOf('create_status" == "201"')
-  const bodyPatch = workflow.indexOf('api_request PATCH "$api_root/releases/$release_id"')
-  assert.ok(createSuccess !== -1)
-  assert.ok(bodyPatch > createSuccess)
-  assert.match(workflow, /The draft was created, but its body could not be updated; it remains a draft and was not published/)
-  assert.match(workflow, /generated notes and React singleton gate notice/)
+test('deployment contract has no tag mutation, package publish, remote deploy, or URL change', () => {
+  const deploy = jobBlock('deploy-release')
+  assert.doesNotMatch(deploy, /git push .*tags|git tag (?:-f|--force)|force-push/i)
+  assert.doesNotMatch(deploy, /npm publish|yarn publish|npm pack/i)
+  assert.doesNotMatch(deploy, /tmx-(?:mercury|moon|earth).*deploy|remote application deployment/i)
+  assert.doesNotMatch(deploy, /sed .*VITE_REMOTE|VITE_REMOTE_.*>>?/)
+  assert.match(deploy, /TAG_NAME: \$\{\{ github\.ref_name \}\}/)
+  assert.match(deploy, /COMMIT_SHA: \$\{\{ needs\.validate-tag\.outputs\.commit_sha \}\}/)
+})
+
+test('release script remains the only version/tag producer and deploy uses guarded local wrapper', () => {
+  assert.equal(packageJson.devDependencies['netlify-cli'], '27.23.1')
+  assert.equal(packageJson.scripts.deploy, 'node scripts/deploy.mjs')
+  assert.equal(packageJson.scripts.predeploy, 'yarn build')
+  assert.match(packageJson.scripts['test:release'], /tests\/deployment-gate\.test\.mjs/)
+  assert.equal(packageJson.scripts.release, 'node scripts/release.mjs')
+  assert.doesNotMatch(packageJson.scripts.deploy, /--force|skip-gate|override/i)
 })

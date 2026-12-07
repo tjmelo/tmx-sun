@@ -454,11 +454,11 @@ give them different remote URLs.
 | `yarn dev` | Start Vite in development mode |
 | `yarn build` | Type-check with `tsc -b` and build with Vite |
 | `yarn lint` | Run ESLint over the repository |
-| `yarn test:release` | Run focused release-command and tag-workflow tests |
-| `yarn release` | Prepare a versioned release commit/tag and trigger a draft GitHub Release |
+| `yarn test:release` | Run release, tag-workflow, compatibility-gate, and deployment-contract tests |
+| `yarn release` | Prepare and push a versioned release tag, triggering validation, a draft GitHub Release, and gated deployment attempts |
 | `yarn preview` | Preview the production build with Vite |
 | `yarn serve` | Serve `dist/` as a static SPA with `serve -s` |
-| `yarn deploy` | Publish `dist/` to GitHub Pages with `gh-pages` |
+| `yarn deploy` | Build and check the shared React singleton gate before any GitHub Pages publish |
 | `yarn predeploy` | Runs `yarn build` automatically before `deploy` |
 
 ## Adding a new remote
@@ -475,13 +475,10 @@ The host is intentionally easy to extend. To add a new Module Federation applica
    - Add `VITE_REMOTE_TMX_MARS_PATH=TmxMars@https://.../remoteEntry.js` to
      `.env.development` and `.env.production`.
 
-3. **Register the remote in the federation config.**
-
-   ```ts
-   remotes: {
-     TmxMars: process.env.VITE_REMOTE_TMX_MARS_PATH ?? '',
-   }
-   ```
+3. **Register the remote in `config/active-remotes.json`.**
+   Add its alias, stable application ID, `VITE_REMOTE_*_PATH` input, entry and
+   attestation paths, route, and currently documented compatibility. Vite and the
+   release gate both consume this registry; do not maintain a second remote list.
 
 4. **Add the menu entry and route.**
    - Add `MARS = 'Mars'` to `MENUS` in `src/types.ts`.
@@ -510,9 +507,11 @@ The `homepage` field points to `https://tmx-sun.netlify.app/`, and
 This is the SPA history fallback. Without it, a direct navigation to `/tmx-mercury` would ask the
 static host for a file that does not exist and return a 404 instead of the host shell.
 
-### GitHub Pages (legacy script)
+### GitHub Pages (guarded local deployment)
 
-`yarn deploy` publishes `dist/` with `gh-pages`. A project page is served from a subpath such as
+`yarn deploy` runs the shared live compatibility gate before it can call `gh-pages`.
+If any active remote is incompatible, missing evidence, unreachable, or not configured,
+the command exits without publishing. There is no override. A project page is served from a subpath such as
 `https://tjmelo.github.io/tmx-sun/`. Vite's default `base` is `/`, so a plain `yarn build` produces
 root-relative asset URLs (`/assets/...`) that break under that subpath. If GitHub Pages is used,
 build with the correct base, for example:
@@ -540,10 +539,10 @@ plugin but exposes no modules.
 ## Draft releases from tags
 
 The [`tag-release.yml`](.github/workflows/tag-release.yml) workflow runs when a `v*` tag is pushed.
-It accepts SemVer tags such as `v1.2.3`, `v1.2.3-rc.1`, and `v1.2.3+build.5`, resolves the tag to
-its commit, checks out that exact commit, and runs the frozen Yarn install, lint, and production
-build checks. A successful run prepares one **draft GitHub Release** with GitHub-generated notes.
-An existing Release for the tag is left untouched and reported as a conflict.
+It validates SemVer, resolves and checks out the exact tagged commit, runs the frozen install,
+release tests, lint, and build, and creates a checksummed `dist/` artifact bound to the tag, SHA,
+workflow run, and remote configuration. A separate sibling job prepares a **draft GitHub Release**.
+Deployment is not coupled to draft creation.
 
 Prepare a release from a clean, synchronized branch with a nonempty `## [Unreleased]` section:
 
@@ -555,23 +554,35 @@ Choose major, minor, or patch when prompted. The command checks the repository a
 runs `yarn test:release`, `yarn lint`, and `yarn build`, then updates `package.json` and transfers
 the Unreleased notes into a dated changelog entry. Review the version, notes, commit, tag, upstream,
 and ordered pushes in the final summary. Confirming creates an annotated tag, pushes the commit
-first and the tag second, and triggers the workflow above. Declining leaves the prepared file
+first and the tag second, and triggers validation plus both deployment attempts in the workflow.
+Declining leaves the prepared file
 changes for review without committing or pushing. If the tag push fails after the commit push, use
 the exact `git push <upstream-remote> <tag>` recovery command printed by the tool; do not recreate
 the commit or tag.
 
-Maintainers should review the draft's notes, tag/commit, and validation run before deciding what
-happens next. A draft is release preparation only: it is **not production deployment approval**.
-The React 19 host remains gated until every active remote confirms the React 19 singleton contract,
-including Moon and Earth. This workflow does not publish a Release, run `yarn deploy`, or change
-production hosting or remote configuration.
+The deployment job requires the protected `production` environment, explicit
+`PRODUCTION_DEPLOYMENT_ENABLED=true`, and target-specific protected configuration.
+It re-checks tag-to-SHA identity, verifies the same-run artifact manifest, then evaluates the
+shared React singleton gate. If that gate is closed, neither provider is called; the summary
+reports both targets as blocked. With an open gate, GitHub Pages and Netlify are attempted
+independently and each result is reported separately. Netlify uses the pinned CLI and accepts
+`NETLIFY_AUTH_TOKEN` and `NETLIFY_SITE_ID` only as environment values.
+
+**Production remains blocked today.** The registry preserves the documented Moon and Earth
+React 18.3.1 state as a blocking veto; updating that status is not enough to open the gate.
+Remote-attestation adoption and protected provider configuration are not confirmed. Do not run
+`yarn release`, push a tag, or invoke a real provider as a test. Remote upgrades/attestations,
+production URL verification, Pages permissions/settings, and Netlify account/site/secret
+provisioning remain external maintainer requirements. A draft is preparation metadata, not
+deployment approval. This feature does not publish packages, deploy remote applications, mutate
+remote URLs, publish a GitHub Release, or modify hosting settings.
 
 ## Testing and quality
 
 | Workflow | Trigger | What it does |
 |---|---|---|
 | [`ci.yml`](.github/workflows/ci.yml) | PR and push to `main` | Node 24 from `.nvmrc`, frozen Yarn install, release-tool tests, lint, build |
-| [`tag-release.yml`](.github/workflows/tag-release.yml) | Push of a `v*` tag | Tests release tooling, then validates the tagged commit and prepares a draft Release only |
+| [`tag-release.yml`](.github/workflows/tag-release.yml) | Push of a `v*` tag | Validates an exact-SHA artifact, creates a draft sibling, gates deployment, and reports Pages/Netlify independently |
 | [`codeql.yml`](.github/workflows/codeql.yml) | PR, push, weekly schedule | CodeQL analysis for JavaScript/TypeScript |
 | [`code-review.yml`](.github/workflows/code-review.yml) | PR to `main` | Runs ESLint through reviewdog and posts PR review comments |
 
