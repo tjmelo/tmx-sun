@@ -1,4 +1,4 @@
-name: Prepare draft release
+name: Prepare and deploy release tag
 
 on:
   push:
@@ -6,12 +6,16 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  draft-release:
-    name: Validate tag and prepare draft
+  validate-tag:
+    name: Validate exact release revision
     runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.tag.outputs.name }}
+      commit_sha: ${{ steps.resolve.outputs.commit_sha }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
     steps:
       - name: Checkout repository history
         uses: actions/checkout@v4
@@ -27,44 +31,35 @@ jobs:
         run: |
           semver_regex='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+([0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*))?$'
           if [[ ! "$TAG_NAME" =~ $semver_regex ]]; then
-            echo "::error title=Invalid version tag::$TAG_NAME is not a valid v-prefixed SemVer tag."
+            echo "::error title=Invalid version tag::The pushed ref is not a valid v-prefixed SemVer tag."
             exit 1
           fi
 
           tag_without_build="${TAG_NAME%%+*}"
-          if [[ "$tag_without_build" == *-* ]]; then
-            prerelease=true
-          else
-            prerelease=false
-          fi
+          if [[ "$tag_without_build" == *-* ]]; then prerelease=true; else prerelease=false; fi
+          printf 'name=%s\nprerelease=%s\n' "$TAG_NAME" "$prerelease" >> "$GITHUB_OUTPUT"
 
-          {
-            printf 'name=%s\n' "$TAG_NAME"
-            printf 'prerelease=%s\n' "$prerelease"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Resolve tag to commit
+      - name: Resolve tag to immutable commit
         id: resolve
         env:
           TAG_NAME: ${{ steps.tag.outputs.name }}
+          EVENT_COMMIT_SHA: ${{ github.sha }}
         shell: bash
         run: |
-          if ! commit_sha="$(git rev-parse --verify "${TAG_NAME}^{commit}" 2>/dev/null)"; then
-            echo "::error title=Tag does not resolve to a commit::$TAG_NAME cannot be resolved to a commit."
+          set -euo pipefail
+          commit_sha="$(git rev-parse --verify "${TAG_NAME}^{commit}")"
+          [[ "$(git cat-file -t "$commit_sha")" == "commit" ]]
+          if [[ "$commit_sha" != "$EVENT_COMMIT_SHA" ]]; then
+            echo "::error title=Tag changed::The pushed tag no longer resolves to the commit associated with this event."
             exit 1
           fi
-          if [[ "$(git cat-file -t "$commit_sha")" != "commit" ]]; then
-            echo "::error title=Invalid tag target::$TAG_NAME does not resolve to a commit object."
-            exit 1
-          fi
-
           printf 'commit_sha=%s\n' "$commit_sha" >> "$GITHUB_OUTPUT"
 
       - name: Checkout tagged commit
         uses: actions/checkout@v4
         with:
           ref: ${{ steps.resolve.outputs.commit_sha }}
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Verify checked out commit
@@ -72,11 +67,8 @@ jobs:
           EXPECTED_COMMIT: ${{ steps.resolve.outputs.commit_sha }}
         shell: bash
         run: |
-          actual_commit="$(git rev-parse HEAD)"
-          if [[ "$actual_commit" != "$EXPECTED_COMMIT" ]]; then
-            echo "::error title=Unexpected checkout::Expected $EXPECTED_COMMIT but checked out $actual_commit."
-            exit 1
-          fi
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$EXPECTED_COMMIT" ]]
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -87,25 +79,61 @@ jobs:
       - name: Install dependencies
         run: yarn install --frozen-lockfile
 
-      - name: Test release tooling
+      - name: Test release and deployment contracts
         run: yarn test:release
 
       - name: Lint tagged commit
         run: yarn lint
 
       - name: Build tagged commit
+        env:
+          VITE_REMOTE_TMX_MERCURY_PATH: ${{ vars.VITE_REMOTE_TMX_MERCURY_PATH }}
+          VITE_REMOTE_TMX_MOON_PATH: ${{ vars.VITE_REMOTE_TMX_MOON_PATH }}
+          VITE_REMOTE_TMX_EARTH_PATH: ${{ vars.VITE_REMOTE_TMX_EARTH_PATH }}
         run: yarn build
 
-      - name: Create and verify draft release
+      - name: Create tag, revision, run, and content-bound artifact manifest
+        env:
+          TAG_NAME: ${{ steps.tag.outputs.name }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+          RUN_ID: ${{ github.run_id }}
+          VITE_REMOTE_TMX_MERCURY_PATH: ${{ vars.VITE_REMOTE_TMX_MERCURY_PATH }}
+          VITE_REMOTE_TMX_MOON_PATH: ${{ vars.VITE_REMOTE_TMX_MOON_PATH }}
+          VITE_REMOTE_TMX_EARTH_PATH: ${{ vars.VITE_REMOTE_TMX_EARTH_PATH }}
+        run: node scripts/deployment-artifact.mjs create
+
+      - name: Upload validated distribution artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist-${{ github.run_id }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  draft-release:
+    name: Create draft release notes
+    needs: validate-tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout the validated tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-tag.outputs.commit_sha }}
+          fetch-depth: 0
+
+      - name: Verify tag identity and create draft only
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.tag.outputs.name }}
-          PRERELEASE: ${{ steps.tag.outputs.prerelease }}
-          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+          TAG_NAME: ${{ needs.validate-tag.outputs.tag_name }}
+          COMMIT_SHA: ${{ needs.validate-tag.outputs.commit_sha }}
+          PRERELEASE: ${{ needs.validate-tag.outputs.prerelease }}
           REPOSITORY: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
+          [[ "$(git rev-parse "${TAG_NAME}^{commit}")" == "$COMMIT_SHA" ]]
 
           api_root="https://api.github.com/repos/$REPOSITORY"
           tag_encoded="$(jq -rn --arg value "$TAG_NAME" '$value | @uri')"
@@ -273,3 +301,170 @@ jobs:
             }
 
           echo "Verified draft Release for $TAG_NAME at $COMMIT_SHA: $(jq -r '.html_url' "$response_file")"
+
+  deploy-release:
+    name: Gate and attempt both production targets
+    needs: validate-tag
+    if: always()
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Initialize safe target results
+        id: initial
+        run: |
+          printf 'state=blocked\n' >> "$GITHUB_OUTPUT"
+
+      - name: Checkout validated commit
+        if: needs.validate-tag.result == 'success'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-tag.outputs.commit_sha }}
+          fetch-depth: 0
+
+      - name: Re-verify tag-to-commit identity
+        id: identity
+        if: needs.validate-tag.result == 'success'
+        env:
+          TAG_NAME: ${{ needs.validate-tag.outputs.tag_name }}
+          COMMIT_SHA: ${{ needs.validate-tag.outputs.commit_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$COMMIT_SHA" ]]
+          [[ "$(git rev-parse --verify "${TAG_NAME}^{commit}")" == "$COMMIT_SHA" ]]
+          printf 'state=verified\n' >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        if: steps.identity.outcome == 'success'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: yarn
+
+      - name: Install pinned deployment dependencies
+        if: steps.identity.outcome == 'success'
+        run: yarn install --frozen-lockfile
+
+      - name: Download artifact from this validated workflow run only
+        if: steps.identity.outcome == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist-${{ github.run_id }}
+          path: dist
+          run-id: ${{ github.run_id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify artifact tag, SHA, run, remote configuration, and contents
+        id: artifact
+        if: steps.identity.outcome == 'success'
+        env:
+          TAG_NAME: ${{ needs.validate-tag.outputs.tag_name }}
+          COMMIT_SHA: ${{ needs.validate-tag.outputs.commit_sha }}
+          RUN_ID: ${{ github.run_id }}
+          VITE_REMOTE_TMX_MERCURY_PATH: ${{ vars.VITE_REMOTE_TMX_MERCURY_PATH }}
+          VITE_REMOTE_TMX_MOON_PATH: ${{ vars.VITE_REMOTE_TMX_MOON_PATH }}
+          VITE_REMOTE_TMX_EARTH_PATH: ${{ vars.VITE_REMOTE_TMX_EARTH_PATH }}
+        run: |
+          node scripts/deployment-artifact.mjs verify
+          printf 'state=verified\n' >> "$GITHUB_OUTPUT"
+
+      - name: Evaluate shared live React singleton gate
+        id: gate
+        if: steps.artifact.outcome == 'success'
+        continue-on-error: true
+        env:
+          VITE_REMOTE_TMX_MERCURY_PATH: ${{ vars.VITE_REMOTE_TMX_MERCURY_PATH }}
+          VITE_REMOTE_TMX_MOON_PATH: ${{ vars.VITE_REMOTE_TMX_MOON_PATH }}
+          VITE_REMOTE_TMX_EARTH_PATH: ${{ vars.VITE_REMOTE_TMX_EARTH_PATH }}
+        shell: bash
+        run: |
+          set +e
+          gate_json="$(node scripts/check-remote-compatibility.mjs 2>/dev/null)"
+          gate_exit=$?
+          set -e
+          verdict="$(GATE_JSON="$gate_json" node -e 'try { process.stdout.write(JSON.parse(process.env.GATE_JSON).verdict ?? "blocked") } catch { process.stdout.write("blocked") }')"
+          reason="$(GATE_JSON="$gate_json" node -e 'try { const r = JSON.parse(process.env.GATE_JSON); process.stdout.write((r.failures ?? []).map(({remote, code}) => `${remote}:${code}`).join(", ") || "all remotes verified") } catch { process.stdout.write("gate-evaluation-failed") }')"
+          [[ "$verdict" == "open" ]] || verdict=blocked
+          printf 'verdict=%s\nreason=%s\n' "$verdict" "$reason" >> "$GITHUB_OUTPUT"
+          [[ "$gate_exit" -eq 0 && "$verdict" == "open" ]]
+
+      - name: GitHub Pages deployment
+        id: pages
+        if: always() && steps.artifact.outcome == 'success' && steps.gate.outputs.verdict == 'open'
+        continue-on-error: true
+        env:
+          PRODUCTION_DEPLOYMENT_ENABLED: ${{ vars.PRODUCTION_DEPLOYMENT_ENABLED }}
+          GITHUB_PAGES_DEPLOY_ENABLED: ${{ vars.GITHUB_PAGES_DEPLOY_ENABLED }}
+          GITHUB_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set +e
+          if [[ "$PRODUCTION_DEPLOYMENT_ENABLED" != "true" || "$GITHUB_PAGES_DEPLOY_ENABLED" != "true" ]]; then
+            printf 'state=failed\ncategory=protected-configuration-missing\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          provider_log="$RUNNER_TEMP/pages-provider.log"
+          timeout 10m ./node_modules/.bin/gh-pages -d dist > "$provider_log" 2>&1
+          provider_status=$?
+          set -e
+          if [[ "$provider_status" -eq 0 ]]; then
+            printf 'state=succeeded\ncategory=published\n' >> "$GITHUB_OUTPUT"
+          elif [[ "$provider_status" -eq 124 ]] || grep -Eiq 'timeout|timed out|connection reset|socket hang up|ECONNRESET|ETIMEDOUT|EAI_AGAIN' "$provider_log"; then
+            printf 'state=uncertain\ncategory=provider-timeout\n' >> "$GITHUB_OUTPUT"
+          elif grep -Eiq 'unauthorized|forbidden|permission denied|authentication failed|HTTP 4[0-9][0-9]|status code: 4[0-9][0-9]' "$provider_log"; then
+            printf 'state=failed\ncategory=provider-rejected-or-unavailable\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'state=uncertain\ncategory=provider-acknowledgement-uncertain\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Netlify production deployment
+        id: netlify
+        if: always() && steps.artifact.outcome == 'success' && steps.gate.outputs.verdict == 'open'
+        continue-on-error: true
+        env:
+          PRODUCTION_DEPLOYMENT_ENABLED: ${{ vars.PRODUCTION_DEPLOYMENT_ENABLED }}
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: ${{ vars.NETLIFY_SITE_ID }}
+        shell: bash
+        run: |
+          set +e
+          if [[ "$PRODUCTION_DEPLOYMENT_ENABLED" != "true" || -z "$NETLIFY_AUTH_TOKEN" || -z "$NETLIFY_SITE_ID" ]]; then
+            printf 'state=failed\ncategory=protected-configuration-missing\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          provider_log="$RUNNER_TEMP/netlify-provider.log"
+          timeout 10m ./node_modules/.bin/netlify deploy --prod --dir dist > "$provider_log" 2>&1
+          provider_status=$?
+          set -e
+          if [[ "$provider_status" -eq 0 ]]; then
+            printf 'state=succeeded\ncategory=published\n' >> "$GITHUB_OUTPUT"
+          elif [[ "$provider_status" -eq 124 ]] || grep -Eiq 'timeout|timed out|connection reset|socket hang up|ECONNRESET|ETIMEDOUT|EAI_AGAIN' "$provider_log"; then
+            printf 'state=uncertain\ncategory=provider-timeout\n' >> "$GITHUB_OUTPUT"
+          elif grep -Eiq 'unauthorized|forbidden|permission denied|authentication failed|HTTP 4[0-9][0-9]|status code: 4[0-9][0-9]' "$provider_log"; then
+            printf 'state=failed\ncategory=provider-rejected-or-unavailable\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'state=uncertain\ncategory=provider-acknowledgement-uncertain\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Report independent target results
+        if: always()
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ needs.validate-tag.outputs.commit_sha }}
+          GATE_VERDICT: ${{ steps.gate.outputs.verdict || 'blocked' }}
+          GATE_REASON: ${{ steps.gate.outputs.reason || 'tag-validation-or-artifact-verification-did-not-complete' }}
+          GITHUB_PAGES_RESULT: ${{ steps.pages.outputs.state || 'blocked' }}
+          NETLIFY_RESULT: ${{ steps.netlify.outputs.state || 'blocked' }}
+        run: node scripts/deployment-results.mjs summary
+
+      - name: Require confirmed success from both targets
+        if: always()
+        env:
+          GATE_VERDICT: ${{ steps.gate.outputs.verdict || 'blocked' }}
+          GITHUB_PAGES_RESULT: ${{ steps.pages.outputs.state || 'blocked' }}
+          NETLIFY_RESULT: ${{ steps.netlify.outputs.state || 'blocked' }}
+        run: |
+          [[ "$GATE_VERDICT" == "open" && "$GITHUB_PAGES_RESULT" == "succeeded" && "$NETLIFY_RESULT" == "succeeded" ]]

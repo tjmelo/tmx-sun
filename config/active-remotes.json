@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "remotes": [
+    {
+      "alias": "TmxMercury",
+      "applicationId": "tmx-mercury",
+      "active": true,
+      "productionUrlSource": "VITE_REMOTE_TMX_MERCURY_PATH",
+      "entryPath": "remoteEntry.js",
+      "attestationPath": ".well-known/tmx-react-singleton.json",
+      "route": "/tmx-mercury",
+      "documentedReactVersion": "19.3.1"
+    },
+    {
+      "alias": "TmxMoon",
+      "applicationId": "tmx-moon",
+      "active": true,
+      "productionUrlSource": "VITE_REMOTE_TMX_MOON_PATH",
+      "entryPath": "remoteEntry.js",
+      "attestationPath": ".well-known/tmx-react-singleton.json",
+      "route": "/tmx-moon",
+      "documentedReactVersion": "18.3.1"
+    },
+    {
+      "alias": "TmxEarth",
+      "applicationId": "tmx-earth",
+      "active": true,
+      "productionUrlSource": "VITE_REMOTE_TMX_EARTH_PATH",
+      "entryPath": "remoteEntry.js",
+      "attestationPath": ".well-known/tmx-react-singleton.json",
+      "route": "/tmx-earth",
+      "documentedReactVersion": "18.3.1"
+    }
+  ]
+}
