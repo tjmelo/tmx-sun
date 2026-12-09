@@ -1,0 +1,10 @@
+services:
+  tmx-sun:
+    build:
+      context: .
+      args:
+        VITE_REMOTE_TMX_MERCURY_PATH: ${VITE_REMOTE_TMX_MERCURY_PATH-}
+        VITE_REMOTE_TMX_MOON_PATH: ${VITE_REMOTE_TMX_MOON_PATH-}
+        VITE_REMOTE_TMX_EARTH_PATH: ${VITE_REMOTE_TMX_EARTH_PATH-}
+    ports:
+      - "3000:80"
