@@ -110,6 +110,361 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  publish-docker-hub:
+    name: Publish gated Docker Hub image
+    needs: validate-tag
+    if: needs.validate-tag.result == 'success'
+    runs-on: ubuntu-latest
+    env:
+      TAG_NAME: ${{ needs.validate-tag.outputs.tag_name }}
+      COMMIT_SHA: ${{ needs.validate-tag.outputs.commit_sha }}
+      EVENT_COMMIT_SHA: ${{ github.sha }}
+      VITE_REMOTE_TMX_MERCURY_PATH: ${{ vars.VITE_REMOTE_TMX_MERCURY_PATH }}
+      VITE_REMOTE_TMX_MOON_PATH: ${{ vars.VITE_REMOTE_TMX_MOON_PATH }}
+      VITE_REMOTE_TMX_EARTH_PATH: ${{ vars.VITE_REMOTE_TMX_EARTH_PATH }}
+      DOCKER_HUB_VERSION_TAGS_IMMUTABLE: ${{ vars.DOCKER_HUB_VERSION_TAGS_IMMUTABLE }}
+    steps:
+      - name: Checkout the validated tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate-tag.outputs.commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Revalidate exact stable tag and commit identity
+        id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          stable_tag_regex='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$TAG_NAME" =~ $stable_tag_regex ]]; then
+            printf 'stable=false\ncategory=non-stable-tag\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          tag_commit="$(git rev-parse --verify "${TAG_NAME}^{commit}")"
+          head_commit="$(git rev-parse HEAD)"
+          if [[ "$tag_commit" != "$COMMIT_SHA" || "$tag_commit" != "$EVENT_COMMIT_SHA" || "$head_commit" != "$COMMIT_SHA" ]]; then
+            printf 'stable=false\ncategory=tag-commit-mismatch\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf 'stable=true\ncategory=validated\n' >> "$GITHUB_OUTPUT"
+
+      - name: Validate configured remote build inputs
+        id: remote_config
+        if: steps.identity.outputs.stable == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$VITE_REMOTE_TMX_MERCURY_PATH" || -z "$VITE_REMOTE_TMX_MOON_PATH" || -z "$VITE_REMOTE_TMX_EARTH_PATH" ]]; then
+            printf 'state=blocked\ncategory=remote-configuration-missing\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf 'state=valid\n' >> "$GITHUB_OUTPUT"
+
+      - name: Require Docker Hub version-tag immutability policy
+        id: immutable_policy
+        if: steps.identity.outputs.stable == 'true' && steps.remote_config.outputs.state == 'valid'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$DOCKER_HUB_VERSION_TAGS_IMMUTABLE" != "true" ]]; then
+            printf 'state=blocked\ncategory=version-tag-immutability-not-confirmed\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf 'state=enabled\n' >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js for fresh live gate evaluation
+        if: steps.immutable_policy.outputs.state == 'enabled'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: yarn
+
+      - name: Install pinned dependencies for live gate
+        if: steps.immutable_policy.outputs.state == 'enabled'
+        run: yarn install --frozen-lockfile
+
+      - name: Evaluate fresh live React singleton gate
+        id: gate
+        if: steps.immutable_policy.outputs.state == 'enabled'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -uo pipefail
+          set +e
+          gate_json="$(node scripts/check-remote-compatibility.mjs 2>/dev/null)"
+          gate_exit=$?
+          set -e
+          verdict="$(GATE_JSON="$gate_json" node -e 'try { const value = JSON.parse(process.env.GATE_JSON); process.stdout.write(value.verdict === "open" ? "open" : "blocked") } catch { process.stdout.write("blocked") }')"
+          if [[ "$gate_exit" -ne 0 || "$verdict" != "open" ]]; then
+            verdict=blocked
+            category=gate-closed-or-unavailable
+          else
+            category=gate-open
+          fi
+          printf 'verdict=%s\ncategory=%s\n' "$verdict" "$category" >> "$GITHUB_OUTPUT"
+
+      - name: Check protected Docker Hub credentials
+        id: credentials
+        if: steps.gate.outputs.verdict == 'open'
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$DOCKER_USERNAME" || -z "$DOCKER_PASSWORD" ]]; then
+            printf 'state=missing\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf 'state=available\n' >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate to Docker Hub
+        id: auth
+        if: steps.gate.outputs.verdict == 'open' && steps.credentials.outputs.state == 'available'
+        continue-on-error: true
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        shell: bash
+        run: |
+          set +x
+          set -o pipefail
+          login_log="$RUNNER_TEMP/docker-login.log"
+          if printf '%s' "$DOCKER_PASSWORD" | docker login docker.io --username "$DOCKER_USERNAME" --password-stdin > "$login_log" 2>&1; then
+            printf 'state=authenticated\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'state=failed\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Docker Hub version-tag preflight
+        id: preflight
+        if: steps.auth.outputs.state == 'authenticated'
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repository_url="https://hub.docker.com/v2/repositories/${DOCKER_USERNAME}/tmx-sun/"
+          tag_url="https://hub.docker.com/v2/repositories/${DOCKER_USERNAME}/tmx-sun/tags/${TAG_NAME}/"
+          if ! repository_status="$(curl --silent --output /dev/null --write-out '%{http_code}' --connect-timeout 10 --max-time 30 "$repository_url" 2>/dev/null)" \
+            || [[ "$repository_status" != "200" ]]; then
+            printf 'state=blocked\ncategory=registry-repository-unavailable\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if http_status="$(curl --silent --output /dev/null --write-out '%{http_code}' --connect-timeout 10 --max-time 30 "$tag_url" 2>/dev/null)"; then
+            case "$http_status" in
+              404) printf 'state=absent\n' >> "$GITHUB_OUTPUT" ;;
+              200) printf 'state=exists\n' >> "$GITHUB_OUTPUT" ;;
+              *) printf 'state=blocked\ncategory=registry-preflight-error\n' >> "$GITHUB_OUTPUT" ;;
+            esac
+          else
+            printf 'state=blocked\ncategory=registry-preflight-unavailable\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify an existing immutable version tag for a safe retry
+        id: existing_tag
+        if: steps.preflight.outputs.state == 'exists'
+        continue-on-error: true
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version_ref="docker.io/${DOCKER_USERNAME}/tmx-sun:${TAG_NAME}"
+          latest_ref="docker.io/${DOCKER_USERNAME}/tmx-sun:latest"
+          remote_config_digest="$(printf '%s\n' \
+            "$VITE_REMOTE_TMX_MERCURY_PATH" \
+            "$VITE_REMOTE_TMX_MOON_PATH" \
+            "$VITE_REMOTE_TMX_EARTH_PATH" | sha256sum | cut -d ' ' -f 1)"
+          if ! docker pull "$version_ref" > "$RUNNER_TEMP/docker-existing-tag-pull.log" 2>&1; then
+            printf 'state=conflict\ncategory=existing-tag-unverifiable\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          image_version="$(docker image inspect "$version_ref" --format '{{index .Config.Labels "org.opencontainers.image.version"}}' 2>/dev/null || true)"
+          image_revision="$(docker image inspect "$version_ref" --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' 2>/dev/null || true)"
+          image_remote_config="$(docker image inspect "$version_ref" --format '{{index .Config.Labels "org.opencontainers.image.tmx-sun.remote-config-sha256"}}' 2>/dev/null || true)"
+          if [[ "$image_version" != "$TAG_NAME" || "$image_revision" != "$COMMIT_SHA" || "$image_remote_config" != "$remote_config_digest" ]]; then
+            printf 'state=conflict\ncategory=existing-tag-identity-mismatch\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! docker tag "$version_ref" "$latest_ref"; then
+            printf 'state=conflict\ncategory=existing-tag-local-alias-failed\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf 'state=verified\n' >> "$GITHUB_OUTPUT"
+
+      - name: Build image once from the validated Dockerfile and inputs
+        id: image_build
+        if: steps.preflight.outputs.state == 'absent'
+        continue-on-error: true
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version_ref="docker.io/${DOCKER_USERNAME}/tmx-sun:${TAG_NAME}"
+          latest_ref="docker.io/${DOCKER_USERNAME}/tmx-sun:latest"
+          build_context="$(mktemp -d "$RUNNER_TEMP/tmx-sun-docker-context.XXXXXX")"
+          git archive --format=tar "$COMMIT_SHA" | tar -xf - -C "$build_context"
+          if [[ -f "$build_context/.env.production" ]]; then
+            rm -- "$build_context/.env.production"
+          fi
+          remote_config_digest="$(printf '%s\n' \
+            "$VITE_REMOTE_TMX_MERCURY_PATH" \
+            "$VITE_REMOTE_TMX_MOON_PATH" \
+            "$VITE_REMOTE_TMX_EARTH_PATH" | sha256sum | cut -d ' ' -f 1)"
+          if docker build --file "$build_context/Dockerfile" \
+            --tag "$version_ref" \
+            --tag "$latest_ref" \
+            --label "org.opencontainers.image.version=${TAG_NAME}" \
+            --label "org.opencontainers.image.revision=${COMMIT_SHA}" \
+            --label "org.opencontainers.image.tmx-sun.remote-config-sha256=${remote_config_digest}" \
+            --build-arg "VITE_REMOTE_TMX_MERCURY_PATH=${VITE_REMOTE_TMX_MERCURY_PATH}" \
+            --build-arg "VITE_REMOTE_TMX_MOON_PATH=${VITE_REMOTE_TMX_MOON_PATH}" \
+            --build-arg "VITE_REMOTE_TMX_EARTH_PATH=${VITE_REMOTE_TMX_EARTH_PATH}" \
+            "$build_context" > "$RUNNER_TEMP/docker-build.log" 2>&1; then
+            printf 'state=succeeded\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'state=failed\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push immutable version tag
+        id: push_version
+        if: steps.image_build.outputs.state == 'succeeded'
+        continue-on-error: true
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version_ref="docker.io/${DOCKER_USERNAME}/tmx-sun:${TAG_NAME}"
+          if docker push "$version_ref" > "$RUNNER_TEMP/docker-version-push.log" 2>&1; then
+            printf 'state=succeeded\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'state=failed\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push latest alias for the same built image
+        id: push_latest
+        if: always() && (steps.push_version.outputs.state == 'succeeded' || steps.existing_tag.outputs.state == 'verified')
+        continue-on-error: true
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          latest_ref="docker.io/${DOCKER_USERNAME}/tmx-sun:latest"
+          if docker push "$latest_ref" > "$RUNNER_TEMP/docker-latest-push.log" 2>&1; then
+            printf 'state=succeeded\n' >> "$GITHUB_OUTPUT"
+          else
+            printf 'state=failed\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify both tags resolve to the same image digest
+        id: digest
+        if: always() && (steps.push_version.outputs.state == 'succeeded' || steps.existing_tag.outputs.state == 'verified') && steps.push_latest.outputs.state == 'succeeded'
+        continue-on-error: true
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version_ref="docker.io/${DOCKER_USERNAME}/tmx-sun:${TAG_NAME}"
+          latest_ref="docker.io/${DOCKER_USERNAME}/tmx-sun:latest"
+          version_manifest="$RUNNER_TEMP/version-manifest.json"
+          latest_manifest="$RUNNER_TEMP/latest-manifest.json"
+          if ! docker buildx imagetools inspect --raw "$version_ref" > "$version_manifest" 2>/dev/null \
+            || ! docker buildx imagetools inspect --raw "$latest_ref" > "$latest_manifest" 2>/dev/null; then
+            printf 'state=failed\ncategory=digest-verification-failed\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version_digest="$(sha256sum "$version_manifest" | cut -d ' ' -f 1)"
+          latest_digest="$(sha256sum "$latest_manifest" | cut -d ' ' -f 1)"
+          if [[ ! "$version_digest" =~ ^[a-f0-9]{64}$ || "$version_digest" != "$latest_digest" ]]; then
+            printf 'state=failed\ncategory=digest-mismatch\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          printf 'state=verified\ndigest=sha256:%s\n' "$version_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Report Docker Hub publication outcome
+        if: always()
+        env:
+          STABLE_TAG: ${{ steps.identity.outputs.stable || 'false' }}
+          IDENTITY_CATEGORY: ${{ steps.identity.outputs.category || 'identity-not-verified' }}
+          REMOTE_CONFIG: ${{ steps.remote_config.outputs.state || 'not-checked' }}
+          IMMUTABLE_POLICY: ${{ steps.immutable_policy.outputs.state || 'not-checked' }}
+          GATE_VERDICT: ${{ steps.gate.outputs.verdict || 'not-evaluated' }}
+          CREDENTIAL_STATE: ${{ steps.credentials.outputs.state || 'not-checked' }}
+          AUTH_STATE: ${{ steps.auth.outputs.state || 'not-attempted' }}
+          PREFLIGHT_STATE: ${{ steps.preflight.outputs.state || 'not-checked' }}
+          EXISTING_TAG_STATE: ${{ steps.existing_tag.outputs.state || 'not-checked' }}
+          BUILD_STATE: ${{ steps.image_build.outputs.state || 'not-built' }}
+          VERSION_PUSH_STATE: ${{ steps.push_version.outputs.state || 'not-pushed' }}
+          LATEST_PUSH_STATE: ${{ steps.push_latest.outputs.state || 'not-pushed' }}
+          DIGEST_STATE: ${{ steps.digest.outputs.state || 'not-verified' }}
+          DIGEST: ${{ steps.digest.outputs.digest || 'unavailable' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          outcome=failed
+          category=publication-failed
+          fail_workflow=true
+          if [[ "$STABLE_TAG" != "true" ]]; then
+            outcome=skipped
+            category="$IDENTITY_CATEGORY"
+            fail_workflow=false
+          elif [[ "$REMOTE_CONFIG" != "valid" ]]; then
+            outcome=blocked
+            category=remote-configuration-missing
+            fail_workflow=false
+          elif [[ "$IMMUTABLE_POLICY" != "enabled" ]]; then
+            outcome=blocked
+            category=version-tag-immutability-not-confirmed
+            fail_workflow=false
+          elif [[ "$GATE_VERDICT" != "open" ]]; then
+            outcome=blocked
+            category=gate-closed-or-unavailable
+            fail_workflow=false
+          elif [[ "$CREDENTIAL_STATE" != "available" ]]; then
+            category=authorization-configuration-missing
+          elif [[ "$AUTH_STATE" != "authenticated" ]]; then
+            category=authentication-failed
+          elif [[ "$PREFLIGHT_STATE" == "exists" && "$EXISTING_TAG_STATE" != "verified" ]]; then
+            category=version-tag-conflict
+          elif [[ "$PREFLIGHT_STATE" == "exists" ]]; then
+            :
+          elif [[ "$PREFLIGHT_STATE" != "absent" ]]; then
+            category=registry-preflight-failed
+          elif [[ "$PREFLIGHT_STATE" == "absent" && "$BUILD_STATE" != "succeeded" ]]; then
+            category=build-failed
+          elif [[ "$PREFLIGHT_STATE" == "absent" && "$VERSION_PUSH_STATE" != "succeeded" ]]; then
+            category=version-push-failed
+          elif [[ "$LATEST_PUSH_STATE" != "succeeded" ]]; then
+            category=partial-version-only
+          elif [[ "$DIGEST_STATE" != "verified" ]]; then
+            category=partial-digest-verification-failed
+          else
+            outcome=verified-success
+            category=both-tags-share-digest
+            fail_workflow=false
+          fi
+
+          printf '## Docker Hub image publication\n\n' >> "$GITHUB_STEP_SUMMARY"
+          printf -- '- Outcome: %s\n- Category: %s\n- Tag: %s\n- Commit: %s\n' \
+            "$outcome" "$category" "$TAG_NAME" "$COMMIT_SHA" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$outcome" == "verified-success" ]]; then
+            printf -- '- Image repository: `tmx-sun`\n- Image tags: `%s`, `latest`\n- Digest: `%s`\n' \
+              "$TAG_NAME" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+            echo "::notice title=Docker Hub image published::Verified image tags for ${TAG_NAME} at commit ${COMMIT_SHA}; no application deployment was performed."
+          elif [[ "$outcome" == "blocked" || "$outcome" == "skipped" ]]; then
+            echo "::notice title=Docker Hub publication blocked::No Docker login, build, or push was performed for ${TAG_NAME} (${category})."
+          else
+            echo "::error title=Docker Hub publication failed::Image publication for ${TAG_NAME} stopped at ${category}; no complete publication is claimed."
+          fi
+          if [[ "$fail_workflow" == "true" ]]; then exit 1; fi
+
   draft-release:
     name: Create draft release notes
     needs: validate-tag
