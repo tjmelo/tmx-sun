@@ -423,6 +423,35 @@ To serve the built `dist/` directory as a static SPA (with history fallback):
 yarn serve
 ```
 
+### Local Docker
+
+With Docker and the Compose plugin installed, build and run the production SPA locally:
+
+```sh
+docker compose up --build --detach
+```
+
+Open [http://localhost:3000](http://localhost:3000). Stop the container with:
+
+```sh
+docker compose down
+```
+
+The three `VITE_REMOTE_*_PATH` values are compiled into the image at build time. By default, the
+Docker build uses the values in `.env.production`. To override them, export the desired values
+before building:
+
+```sh
+export VITE_REMOTE_TMX_MERCURY_PATH='TmxMercury@https://example.com/mercury/remoteEntry.js'
+export VITE_REMOTE_TMX_MOON_PATH='TmxMoon@https://example.com/moon/remoteEntry.js'
+export VITE_REMOTE_TMX_EARTH_PATH='TmxEarth@https://example.com/earth/remoteEntry.js'
+docker compose up --build --detach
+```
+
+Changing a remote URL requires rebuilding and recreating the container; runtime environment
+changes do not alter the built federation configuration. This Docker setup is for local hosting
+only. It does not deploy the host or bypass the React singleton compatibility gate for production.
+
 ## Environment variables
 
 Vite loads the env file in [`vite.config.ts`](vite.config.ts) with:

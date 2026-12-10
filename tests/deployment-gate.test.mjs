@@ -24,6 +24,7 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const registry = JSON.parse(
   await readFile(new URL('../config/active-remotes.json', import.meta.url), 'utf8'),
 )
+const tagWorkflow = await readFile(new URL('../.github/workflows/tag-release.yml', import.meta.url), 'utf8')
 const actualRouterSource = await readFile(new URL('../src/Router.tsx', import.meta.url), 'utf8')
 const viteConfigSource = await readFile(new URL('../vite.config.ts', import.meta.url), 'utf8')
 const verifiedRegistry = {
@@ -113,6 +114,58 @@ test('documented Moon and Earth React 18.3.1 state keeps production gate closed'
   assert.equal(contradiction.verdict, 'blocked')
   assert.ok(contradiction.failures.some(({ remote, code }) => remote === 'TmxMoon' && code === 'documented-incompatible'))
   assert.ok(contradiction.failures.some(({ remote, code }) => remote === 'TmxEarth' && code === 'documented-incompatible'))
+})
+
+test('missing or ambiguous configured remote inputs block the live gate before network access', async (t) => {
+  const cases = [
+    ['missing all remote inputs', {}],
+    ['empty Moon input', { ...environmentFor(), VITE_REMOTE_TMX_MOON_PATH: '' }],
+    ['ambiguous Moon input', { ...environmentFor(), VITE_REMOTE_TMX_MOON_PATH: 'Other@https://moon.example/remoteEntry.js' }],
+  ]
+
+  for (const [label, env] of cases) {
+    await t.test(label, async () => {
+      let fetchCalls = 0
+      const result = await evaluateCompatibility({
+        registry: verifiedRegistry,
+        routeSource: routeSource(),
+        env,
+        hostVersions: { react: '19.3.1', reactDom: '19.3.1' },
+        fetchImpl: async () => {
+          fetchCalls += 1
+          throw new Error('invalid configuration must fail before network access')
+        },
+        now: fixedNow,
+      })
+
+      assert.equal(result.verdict, 'blocked')
+      assert.equal(fetchCalls, 0)
+      assert.ok(result.failures.some(({ code }) => (
+        code === 'missing-production-url' || code === 'invalid-federation-url'
+      )))
+    })
+  }
+})
+
+test('tagged gate and Docker build share exactly the active configured remote inputs', () => {
+  const start = tagWorkflow.indexOf('  publish-docker-hub:\n')
+  assert.notEqual(start, -1)
+  const nextJob = tagWorkflow.slice(start + 1).search(/\n  [a-z][\w-]*:\n/)
+  const publish = tagWorkflow.slice(start, nextJob === -1 ? undefined : start + 1 + nextJob)
+  const activeInputs = registry.remotes
+    .filter(({ active }) => active)
+    .map(({ productionUrlSource }) => productionUrlSource)
+    .sort()
+  assert.deepEqual(activeInputs, [
+    'VITE_REMOTE_TMX_EARTH_PATH',
+    'VITE_REMOTE_TMX_MERCURY_PATH',
+    'VITE_REMOTE_TMX_MOON_PATH',
+  ])
+  for (const input of activeInputs) {
+    assert.match(publish, new RegExp(`${input}: \\$\\{\\{ vars\\.${input} \\}\\}`))
+    assert.match(publish, new RegExp(`--build-arg "${input}=\\$\\{${input}\\}"`))
+  }
+  assert.ok(publish.indexOf('check-remote-compatibility.mjs') < publish.indexOf('docker build'))
 })
 
 test('every active remote must return fresh evidence for its exact live entry', async () => {
